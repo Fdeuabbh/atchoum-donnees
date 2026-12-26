@@ -32,6 +32,11 @@ BANDS = {"pm2_5": (10, 20, 25, 50, 75), "pm10": (20, 40, 50, 100, 150), "no2": (
          "ozone": (50, 100, 130, 240, 380), "so2": (100, 200, 350, 500, 750)}
 
 
+def warn(*words):
+    """Visible sur la page d'exécution de GitHub, sans ouvrir le journal."""
+    print("::warning::" + " ".join(map(str, words))[:900].replace("\n", " "), flush=True)
+
+
 def request(dataset, variable, day):
     r = {"variable": [variable], "date": [f"{day}/{day}"], "time": ["00:00"], "type": ["forecast"], "data_format": "netcdf_zip"}
     if dataset == EUROPE:
@@ -53,7 +58,7 @@ def read(path, steps):
         size = steps * len(lat) * len(lon)
         found = [v for v in d.variables.values() if v.size == size and v.ndim >= 3]
         if len(found) != 1:
-            raise ValueError(f"{path}: {len(found)} variables de la taille attendue")
+            raise ValueError(f"{len(found)} variables de la taille attendue, reçu {[(v.name, v.dimensions, v.shape) for v in d.variables.values()]}")
         values = np.ma.filled(found[0][:].astype("float32"), np.nan).reshape(steps, len(lat), len(lon))
     lon = np.round((lon + 180) % 360 - 180, 3)
     i, j = np.argsort(lat), np.argsort(lon)
@@ -121,7 +126,7 @@ def build(fetch, out, day):
             try:
                 return fetch(*job)
             except Exception as e:  # une variable absente ne doit pas priver des autres
-                print("échec", attempt, *job, type(e).__name__, str(e)[:300], flush=True)
+                warn("échec", attempt, *job, type(e).__name__, e)
 
     with ThreadPoolExecutor(4) as pool:
         paths = dict(zip(jobs, pool.map(get, jobs)))
@@ -132,7 +137,7 @@ def build(fetch, out, day):
             if path:
                 return read(path, steps)
         except Exception as e:
-            print("illisible", dataset, variable, type(e).__name__, str(e)[:300], flush=True)
+            warn("illisible", dataset, variable, type(e).__name__, e)
         finally:
             if path:  # décompressés, ces fichiers pèsent plus de 100 Mo chacun
                 pathlib.Path(path).unlink(missing_ok=True)
