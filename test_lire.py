@@ -83,15 +83,13 @@ class Tests(unittest.TestCase):
                 np.testing.assert_allclose(v, 3 * 12.25, rtol=0.022)
                 np.testing.assert_allclose(cell(f, "ozone", la, lo)[1], 61.25, rtol=0.022)
                 np.testing.assert_allclose(cell(f, "pm2_5", la, lo)[1], 15, rtol=0.022)
-                np.testing.assert_allclose(cell(f, "european_aqi", la, lo)[1], 30, rtol=0.022)
+                np.testing.assert_allclose(cell(f, "european_aqi", la, lo)[1], 40, rtol=0.022)
 
     def test_indice(self):
-        z = lambda x: np.full((48, 1, 1), x, "f4")
-        a = {"pm2_5": z(0), "pm10": z(0), "no2": z(0), "so2": z(0), "ozone": z(115)}
-        np.testing.assert_allclose(lire.aqi(a, 24), 50)
-        a["pm2_5"][24:] = 25  # la moyenne sur 24 h monte peu à peu
-        self.assertAlmostEqual(float(lire.aqi(a | {"ozone": z(0)}, 24)[47, 0, 0]), 60, places=3)
-        self.assertLess(float(lire.aqi(a | {"ozone": z(0)}, 24)[25, 0, 0]), 10)
+        clean = {n: np.zeros((1, 1, 1), "f4") for n in lire.BANDS}
+        for name, value, expected in (("pm2_5", 70, 70), ("ozone", 110, 50), ("no2", 25, 40), ("pm10", 270, 100), ("pm2_5", 280, 200)):
+            self.assertAlmostEqual(float(lire.aqi(clean | {name: clean[name] + value})[0, 0, 0]), expected, places=3)
+        self.assertTrue(np.isnan(lire.aqi(clean | {"so2": clean["so2"] + np.nan})).all())
 
     def test_octets(self):
         v = np.array([0, 1, 50, 400, 9000, 1e9, np.nan], "f4")

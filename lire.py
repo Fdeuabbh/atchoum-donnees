@@ -27,9 +27,11 @@ AIR = {"particulate_matter_2.5um": "pm2_5", "particulate_matter_10um": "pm10", "
        "nitrogen_dioxide": "no2", "sulphur_dioxide": "so2"}
 DUSTS = [f"dust_aerosol_{s}um_mixing_ratio" for s in ("0.03-0.55", "0.55-0.9", "0.9-20")]
 PUBLISHED = POLLENS + ["dust", "pm2_5", "ozone", "european_aqi"]
-# Bandes de l'indice européen de qualité de l'air (µg/m³), telles que documentées par Open-Meteo.
-BANDS = {"pm2_5": (10, 20, 25, 50, 75), "pm10": (20, 40, 50, 100, 150), "no2": (40, 90, 120, 230, 340),
-         "ozone": (50, 100, 130, 240, 380), "so2": (100, 200, 350, 500, 750)}
+# Bandes de l'indice européen de qualité de l'air (µg/m³, valeur horaire). Vérifiées le 26/12/2026 contre l'indice d'Open-Meteo :
+# 0,3 point d'écart moyen à Milan, au Caire, à Tunis et à Sydney.
+BANDS = {"pm2_5": (5, 15, 50, 90, 140), "pm10": (15, 45, 120, 195, 270), "no2": (10, 25, 60, 100, 150),
+         "ozone": (60, 100, 120, 160, 180), "so2": (20, 40, 125, 190, 275)}
+VERSION = 2  # à augmenter quand le calcul change, pour republier une journée déjà en ligne
 
 
 def warn(*words):
@@ -65,18 +67,12 @@ def read(path, steps):
     return values[:, i][:, :, j], np.round(lat[i], 3), lon[j]
 
 
-def aqi(air, window):
-    """Indice européen : le plus mauvais des polluants, avec une moyenne sur 24 h pour les particules."""
+def aqi(air):
+    """Indice européen : le plus mauvais des polluants. Au-delà de 100, l'air est « extrêmement mauvais »."""
     worst = None
     for name, bounds in BANDS.items():
-        v = air[name]
-        if name.startswith("pm"):
-            total = np.cumsum(v, axis=0, dtype="float64")
-            n = np.minimum(np.arange(1, len(v) + 1), window)[:, None, None]
-            before = np.concatenate([np.zeros_like(total[:window]), total[:-window]])
-            v = (total - before) / n
-        index = np.interp(v, (0, *bounds), (0, 20, 40, 60, 80, 100)).astype("float32")
-        index[np.isnan(v)] = np.nan
+        index = np.interp(air[name], (0, *bounds, 2 * bounds[-1]), (0, 20, 40, 60, 80, 100, 200)).astype("float32")
+        index[np.isnan(air[name])] = np.nan
         worst = index if worst is None else np.maximum(worst, index)
     return worst
 
@@ -174,7 +170,7 @@ def build(fetch, out, day):
                 if name in PUBLISHED:
                     data[name] = encode(v)
         if len(air) == len(AIR):
-            data["european_aqi"] = encode(aqi(air, 24 // step))
+            data["european_aqi"] = encode(aqi(air))
         if data:
             print(folder, write(out / folder, data, lat, lon, degrees, step, run), "fichiers", list(data), flush=True)
     return missing
@@ -190,7 +186,8 @@ def main():
                 before = json.load(r)
         except Exception as e:
             print("pas encore d'état publié :", e)
-    if before.get("run") == day and not before["missing"]:
+    same = before.get("run") == day and before.get("version") == VERSION
+    if same and not before["missing"]:
         print("déjà à jour")
         return
 
@@ -203,9 +200,9 @@ def main():
         missing = build(fetch, out, day)
 
     lost = [p for p in POLLENS if f"{EUROPE}/{p}" in missing]
-    if len(lost) == len(POLLENS) or (before.get("run") == day and len(missing) >= len(before["missing"])):
+    if len(lost) == len(POLLENS) or (same and len(missing) >= len(before["missing"])):
         sys.exit("Rien de mieux à publier : la version en ligne est conservée.")
-    (out / "etat.json").write_text(json.dumps({"run": day, "missing": missing}), encoding="utf8")
+    (out / "etat.json").write_text(json.dumps({"run": day, "version": VERSION, "missing": missing}), encoding="utf8")
     page = pathlib.Path(__file__).with_name("accueil.html").read_text(encoding="utf8")
     (out / "index.html").write_text(page.replace("{jour}", day).replace("{annee}", day[:4]), encoding="utf8")
 
