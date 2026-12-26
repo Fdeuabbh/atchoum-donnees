@@ -34,7 +34,8 @@ jobs:
       - id: adresse
         uses: actions/configure-pages@v6
       - if: env.CLE != 'true'
-        run: echo "::warning::Le secret ADS_KEY n'existe pas encore, rien n'est téléchargé."
+        # Seulement des vrai/faux, jamais une valeur : la clé est-elle rangée au mauvais endroit ou sous un nom proche ?
+        run: echo "::warning::Le secret ADS_KEY n'existe pas encore, rien n'est téléchargé. Variable au lieu de secret = ${{ vars.ADS_KEY != '' }}, nom proche = ${{ secrets.ADSKEY != '' || secrets.ADS_KEYS != '' || secrets.ADS != '' || secrets.KEY != '' || secrets.ADS_API_KEY != '' || secrets.CDSAPI_KEY != '' || secrets.ASD_KEY != '' || secrets.ADS_KEV != '' || secrets.ADC_KEY != '' || secrets.ADS__KEY != '' || secrets.NAME != '' || secrets.API_KEY != '' }}"
       - if: env.CLE == 'true'
         run: python lire.py public "${{ steps.adresse.outputs.base_url }}"
         env:
