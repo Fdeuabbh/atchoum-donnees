@@ -31,7 +31,7 @@ PUBLISHED = POLLENS + ["dust", "pm2_5", "ozone", "european_aqi"]
 # 0,3 point d'écart moyen à Milan, au Caire, à Tunis et à Sydney.
 BANDS = {"pm2_5": (5, 15, 50, 90, 140), "pm10": (15, 45, 120, 195, 270), "no2": (10, 25, 60, 100, 150),
          "ozone": (60, 100, 120, 160, 180), "so2": (20, 40, 125, 190, 275)}
-VERSION = 2  # à augmenter quand le calcul change, pour republier une journée déjà en ligne
+VERSION = 3  # à augmenter quand le calcul change, pour republier une journée déjà en ligne
 
 
 def warn(*words):
@@ -203,6 +203,8 @@ def main():
     if len(lost) == len(POLLENS) or (same and len(missing) >= len(before["missing"])):
         sys.exit("Rien de mieux à publier : la version en ligne est conservée.")
     (out / "etat.json").write_text(json.dumps({"run": day, "version": VERSION, "missing": missing}), encoding="utf8")
+    for nom in ("confidentialite.html", "conditions.html"):
+        (out / nom).write_bytes(pathlib.Path(__file__).with_name(nom).read_bytes())
     page = pathlib.Path(__file__).with_name("accueil.html").read_text(encoding="utf8")
     (out / "index.html").write_text(page.replace("{jour}", day).replace("{annee}", day[:4]), encoding="utf8")
 
