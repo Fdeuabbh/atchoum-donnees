@@ -3,6 +3,7 @@ import gzip
 import json
 import pathlib
 import tempfile
+import threading
 import unittest
 import zipfile
 
@@ -12,6 +13,10 @@ import numpy as np
 import lire
 
 
+# La bibliothèque NetCDF ne supporte pas l'écriture depuis plusieurs fils à la fois.
+ALONE = threading.Lock()
+
+
 def fake(tmp, dataset, variable, value):
     """Même forme que CAMS : latitude décroissante, longitude de 0 à 360, dimensions de taille 1 en plus."""
     europe = dataset == lire.EUROPE
@@ -19,7 +24,7 @@ def fake(tmp, dataset, variable, value):
     lon = np.arange(-24.95, 45, 0.1) % 360 if europe else np.arange(0, 360, 0.4)
     steps = 97 if europe else 41
     nc = pathlib.Path(tmp) / f"{dataset[5:8]}{variable}.nc"
-    with netCDF4.Dataset(nc, "w") as d:
+    with ALONE, netCDF4.Dataset(nc, "w") as d:
         for n, s in (("time", steps), ("level", 1), ("latitude", len(lat)), ("longitude", len(lon))):
             d.createDimension(n, s)
         d.createVariable("latitude", "f4", ("latitude",))[:] = lat
