@@ -6,6 +6,8 @@ on:
     - cron: "47 12 * * *"
     - cron: "11 16 * * *"
   workflow_dispatch:
+  push:
+    branches: [main]
 permissions:
   contents: write
   pages: write
@@ -16,6 +18,8 @@ jobs:
   publier:
     runs-on: ubuntu-latest
     timeout-minutes: 180
+    env:
+      CLE: ${{ secrets.ADS_KEY != '' }}
     environment:
       name: github-pages
       url: ${{ steps.mise-en-ligne.outputs.page_url }}
@@ -29,7 +33,10 @@ jobs:
       - run: python -m unittest
       - id: adresse
         uses: actions/configure-pages@v6
-      - run: python lire.py public "${{ steps.adresse.outputs.base_url }}"
+      - if: env.CLE != 'true'
+        run: echo "::warning::Le secret ADS_KEY n'existe pas encore, rien n'est téléchargé."
+      - if: env.CLE == 'true'
+        run: python lire.py public "${{ steps.adresse.outputs.base_url }}"
         env:
           CDSAPI_URL: https://ads.atmosphere.copernicus.eu/api
           CDSAPI_KEY: ${{ secrets.ADS_KEY }}
