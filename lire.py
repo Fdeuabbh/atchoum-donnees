@@ -1,0 +1,209 @@
+"""Lit chaque jour les prévisions de Copernicus (CAMS) et les découpe en petits fichiers pour l'application.
+
+Usage : python lire.py DOSSIER [URL_DEJA_PUBLIEE]
+Clé d'accès : variables d'environnement CDSAPI_URL et CDSAPI_KEY, jamais dans ce dépôt.
+
+Un fichier = une ligne JSON (run, step, hours, lat, lon, vars), puis un octet par valeur, rangé [variable][lat][lon][heure].
+Octet b : valeur = exp(b / 27) - 1, 255 = pas de donnée. Le tout est compressé en gzip.
+"""
+import datetime as dt
+import gzip
+import json
+import math
+import pathlib
+import shutil
+import sys
+import tempfile
+import urllib.request
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+
+import netCDF4
+import numpy as np
+
+EUROPE, WORLD = "cams-europe-air-quality-forecasts", "cams-global-atmospheric-composition-forecasts"
+POLLENS = [p + "_pollen" for p in ("alder", "birch", "grass", "hazel", "mugwort", "olive", "ragweed")]
+AIR = {"particulate_matter_2.5um": "pm2_5", "particulate_matter_10um": "pm10", "ozone": "ozone",
+       "nitrogen_dioxide": "no2", "sulphur_dioxide": "so2"}
+DUSTS = [f"dust_aerosol_{s}um_mixing_ratio" for s in ("0.03-0.55", "0.55-0.9", "0.9-20")]
+PUBLISHED = POLLENS + ["dust", "pm2_5", "ozone", "european_aqi"]
+# Bandes de l'indice européen de qualité de l'air (µg/m³), telles que documentées par Open-Meteo.
+BANDS = {"pm2_5": (10, 20, 25, 50, 75), "pm10": (20, 40, 50, 100, 150), "no2": (40, 90, 120, 230, 340),
+         "ozone": (50, 100, 130, 240, 380), "so2": (100, 200, 350, 500, 750)}
+
+
+def request(dataset, variable, day):
+    r = {"variable": [variable], "date": [f"{day}/{day}"], "time": ["00:00"], "type": ["forecast"], "data_format": "netcdf_zip"}
+    if dataset == EUROPE:
+        return r | {"model": ["ensemble"], "level": ["0"], "leadtime_hour": [str(h) for h in range(97)]}
+    if variable in DUSTS or variable in ("ozone", "nitrogen_dioxide", "sulphur_dioxide"):
+        r["model_level"] = ["137"]  # le niveau le plus proche du sol
+    return r | {"leadtime_hour": [str(h) for h in range(0, 121, 3)]}
+
+
+def read(path, steps):
+    """Rend (valeurs [heure, lat, lon], lat, lon) avec les latitudes et longitudes croissantes, de -180 à 180."""
+    if zipfile.is_zipfile(path):
+        with zipfile.ZipFile(path) as z:
+            name = next(n for n in z.namelist() if n.endswith(".nc"))
+            path = pathlib.Path(z.extract(name, f"{path}_nc"))
+    with netCDF4.Dataset(path) as d:
+        lat = np.asarray(next(d[n][:] for n in ("latitude", "lat") if n in d.variables), float)
+        lon = np.asarray(next(d[n][:] for n in ("longitude", "lon") if n in d.variables), float)
+        size = steps * len(lat) * len(lon)
+        found = [v for v in d.variables.values() if v.size == size and v.ndim >= 3]
+        if len(found) != 1:
+            raise ValueError(f"{path}: {len(found)} variables de la taille attendue")
+        values = np.ma.filled(found[0][:].astype("float32"), np.nan).reshape(steps, len(lat), len(lon))
+    lon = np.round((lon + 180) % 360 - 180, 3)
+    i, j = np.argsort(lat), np.argsort(lon)
+    return values[:, i][:, :, j], np.round(lat[i], 3), lon[j]
+
+
+def aqi(air, window):
+    """Indice européen : le plus mauvais des polluants, avec une moyenne sur 24 h pour les particules."""
+    worst = None
+    for name, bounds in BANDS.items():
+        v = air[name]
+        if name.startswith("pm"):
+            total = np.cumsum(v, axis=0, dtype="float64")
+            n = np.minimum(np.arange(1, len(v) + 1), window)[:, None, None]
+            before = np.concatenate([np.zeros_like(total[:window]), total[:-window]])
+            v = (total - before) / n
+        index = np.interp(v, (0, *bounds), (0, 20, 40, 60, 80, 100)).astype("float32")
+        index[np.isnan(v)] = np.nan
+        worst = index if worst is None else np.maximum(worst, index)
+    return worst
+
+
+def encode(v):
+    b = np.round(27 * np.log1p(np.clip(np.nan_to_num(v), 0, None)))
+    return np.where(np.isnan(v), 255, np.minimum(b, 254)).astype("uint8")
+
+
+def decode(b):
+    return np.where(b == 255, np.nan, np.exp(b.astype(float) / 27) - 1)
+
+
+def write(folder, data, lat, lon, degrees, step, run):
+    """[data] : nom -> octets [heure, lat, lon]. Un fichier par carré de [degrees] degrés, nommé d'après son coin sud-ouest."""
+    folder.mkdir(parents=True, exist_ok=True)
+    rows, cols = np.floor(lat / degrees + 1e-6).astype(int), np.floor(lon / degrees + 1e-6).astype(int)
+    hours = len(next(iter(data.values())))
+
+    def tile(key):
+        r, c = key
+        i, j = np.flatnonzero(rows == r), np.flatnonzero(cols == c)
+        names, parts = [], []
+        for name, b in data.items():
+            block = b[:, i[0]:i[-1] + 1, j[0]:j[-1] + 1]
+            if (block != 255).any():
+                names.append(name)
+                parts.append(np.moveaxis(block, 0, 2).tobytes())
+        if names:
+            head = {"run": run, "step": step, "hours": hours, "lat": lat[i].tolist(), "lon": lon[j].tolist(), "vars": names}
+            body = json.dumps(head, separators=(",", ":")).encode() + b"\n" + b"".join(parts)
+            (folder / f"{r}_{c}.gz").write_bytes(gzip.compress(body, 6, mtime=0))
+        return bool(names)
+
+    with ThreadPoolExecutor(4) as pool:
+        return sum(pool.map(tile, [(r, c) for r in np.unique(rows) for c in np.unique(cols)]))
+
+
+def build(fetch, out, day):
+    """[fetch](dataset, variable) rend le chemin du fichier reçu. Rend la liste de ce qui manque."""
+    jobs = [(EUROPE, v) for v in [*POLLENS, "dust", *AIR]]
+    jobs += [(WORLD, v) for v in [*DUSTS, *AIR, "2m_temperature", "surface_pressure"]]
+    missing = []
+
+    def get(job):
+        for attempt in (1, 2):
+            try:
+                return fetch(*job)
+            except Exception as e:  # une variable absente ne doit pas priver des autres
+                print("échec", attempt, *job, type(e).__name__, str(e)[:300], flush=True)
+
+    with ThreadPoolExecutor(4) as pool:
+        paths = dict(zip(jobs, pool.map(get, jobs)))
+
+    def load(dataset, variable):
+        path, steps = paths[dataset, variable], 97 if dataset == EUROPE else 41
+        try:
+            if path:
+                return read(path, steps)
+        except Exception as e:
+            print("illisible", dataset, variable, type(e).__name__, str(e)[:300], flush=True)
+        finally:
+            if path:  # décompressés, ces fichiers pèsent plus de 100 Mo chacun
+                pathlib.Path(path).unlink(missing_ok=True)
+                shutil.rmtree(f"{path}_nc", ignore_errors=True)
+        missing.append(f"{dataset}/{variable}")
+
+    run = f"{day}T00:00Z"
+    for dataset, folder, degrees, step in ((EUROPE, "europe", 1, 1), (WORLD, "monde", 4, 3)):
+        data, air, lat, lon = {}, {}, None, None
+        rho = 1.0
+        if dataset == EUROPE:
+            for name in [*POLLENS, "dust"]:
+                if got := load(dataset, name):
+                    v, lat, lon = got
+                    data[name] = encode(v)
+        else:
+            t, p = load(dataset, "2m_temperature"), load(dataset, "surface_pressure")
+            rho = p[0] / (287.05 * t[0]) if t and p else None
+            sizes = [load(dataset, v) for v in DUSTS]
+            if rho is not None and all(sizes):
+                _, lat, lon = sizes[0]
+                data["dust"] = encode(sum(s[0] for s in sizes) * rho * 1e9)
+        for variable, name in AIR.items():
+            if got := load(dataset, variable):
+                v, lat, lon = got
+                if dataset == WORLD:  # kg/m³ pour les particules, kg/kg pour les gaz
+                    if name.startswith("pm"):
+                        v = v * 1e9
+                    elif rho is None:
+                        continue
+                    else:
+                        v = v * rho * 1e9
+                air[name] = v
+                if name in PUBLISHED:
+                    data[name] = encode(v)
+        if len(air) == len(AIR):
+            data["european_aqi"] = encode(aqi(air, 24 // step))
+        if data:
+            print(folder, write(out / folder, data, lat, lon, degrees, step, run), "fichiers", list(data), flush=True)
+    return missing
+
+
+def main():
+    out, base = pathlib.Path(sys.argv[1]), sys.argv[2].rstrip("/") if len(sys.argv) > 2 else None
+    day = dt.datetime.now(dt.timezone.utc).date().isoformat()
+    before = {}
+    if base:
+        try:
+            with urllib.request.urlopen(f"{base}/etat.json", timeout=30) as r:
+                before = json.load(r)
+        except Exception as e:
+            print("pas encore d'état publié :", e)
+    if before.get("run") == day and not before["missing"]:
+        print("déjà à jour")
+        return
+
+    import cdsapi
+    with tempfile.TemporaryDirectory() as tmp:
+        def fetch(dataset, variable):
+            target = str(pathlib.Path(tmp) / f"{dataset[5:8]}_{variable}.zip")
+            cdsapi.Client(quiet=True, progress=False).retrieve(dataset, request(dataset, variable, day), target)
+            return target
+        missing = build(fetch, out, day)
+
+    lost = [p for p in POLLENS if f"{EUROPE}/{p}" in missing]
+    if len(lost) == len(POLLENS) or (before.get("run") == day and len(missing) >= len(before["missing"])):
+        sys.exit("Rien de mieux à publier : la version en ligne est conservée.")
+    (out / "etat.json").write_text(json.dumps({"run": day, "missing": missing}), encoding="utf8")
+    page = pathlib.Path(__file__).with_name("accueil.html").read_text(encoding="utf8")
+    (out / "index.html").write_text(page.replace("{jour}", day).replace("{annee}", day[:4]), encoding="utf8")
+
+
+if __name__ == "__main__":
+    main()
